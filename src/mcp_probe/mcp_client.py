@@ -4,6 +4,8 @@ import ipaddress
 import json
 import logging
 import socket
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from urllib.parse import quote, quote_plus
 
@@ -67,10 +69,12 @@ class DiscoveryGuard:
         self.patterns = secret_patterns(headers)
         self.diagnostic = None
         self.localhost_authority = None
+        self.failed = asyncio.Event()
 
     def error(self, code: str) -> DiscoveryError:
         if self.diagnostic is None or code == "SECRET_DETECTED":
             self.diagnostic = code
+        self.failed.set()
         return DiscoveryError(code)
 
     def scan(self, payload: bytes | bytearray) -> None:
@@ -130,60 +134,72 @@ async def pin_localhost(target: httpx.URL) -> tuple[httpx.URL, str | None]:
     return target.copy_with(host=str(address)), target.netloc.decode("ascii")
 
 
-async def discover_tools(settings: Configuration, *, transport=None) -> str:
+def failure_code(exc: BaseException, guard: DiscoveryGuard, default: str = "DISCOVERY_FAILED") -> str:
+    """Reduce any transport or SDK failure to a fixed sanitized diagnostic."""
+    leaf = exc
+    while isinstance(leaf, BaseExceptionGroup) and len(leaf.exceptions) == 1:
+        leaf = leaf.exceptions[0]
+    return guard.diagnostic or (str(leaf) if isinstance(leaf, DiscoveryError) else default)
+
+
+def transport_guard(settings: Configuration) -> tuple[DiscoveryGuard, dict[str, str]]:
+    """Resolve credentials into transport-only headers and the guard that contains them."""
     endpoint = httpx.URL(settings.server.url)
     headers = transport_headers(settings.server.auth)
     guard = DiscoveryGuard(endpoint, headers)
     guard.scan(str(endpoint).encode())
     headers["Accept-Encoding"] = "identity"
-    tools = {}
-    catalog_size = 0
-    cursors = set()
-    cursor = None
-    try:
-        async with asyncio.timeout(min(settings.discovery_timeout, settings.run_timeout)):
-            target, authority = await pin_localhost(endpoint)
-            guard.endpoint = target
-            guard.localhost_authority = authority
-            async with httpx.AsyncClient(
-                headers=headers, trust_env=False, follow_redirects=False,
-                cookies=CookieJar(policy=RejectCookies()), transport=transport,
-                event_hooks={"request": [guard.request], "response": [guard.response]},
-            ) as client:
-                async with streamable_http_client(str(target), http_client=client) as (read, write, _):
-                    async with ClientSession(read, write) as session:
-                        initialized = await session.initialize()
-                        for _ in range(MAX_PAGES):
-                            page = await session.list_tools(cursor=cursor)
-                            for tool in page.tools:
-                                if tool.name in tools or len(tools) >= MAX_TOOLS:
-                                    raise DiscoveryError("INVALID_TOOL_CATALOG")
-                                entry = tool.model_dump(
-                                    mode="json", by_alias=True, exclude_none=True,
-                                    include={"name", "description", "inputSchema", "outputSchema", "annotations"},
-                                )
-                                catalog_size += len(json.dumps(entry))
-                                if catalog_size > MAX_PAYLOAD:
-                                    raise DiscoveryError("CATALOG_TOO_LARGE")
-                                tools[tool.name] = entry
-                            cursor = page.nextCursor
-                            if cursor is None:
-                                break
-                            if cursor in cursors:
-                                raise DiscoveryError("INVALID_DISCOVERY_CURSOR")
-                            cursors.add(cursor)
-                        else:
-                            raise DiscoveryError("DISCOVERY_PAGE_LIMIT")
-    except TimeoutError:
-        raise DiscoveryError(guard.diagnostic or "DISCOVERY_TIMEOUT") from None
-    except Exception as exc:
-        leaf = exc
-        while isinstance(leaf, BaseExceptionGroup) and len(leaf.exceptions) == 1:
-            leaf = leaf.exceptions[0]
-        code = str(leaf) if isinstance(leaf, DiscoveryError) else "DISCOVERY_FAILED"
-        raise DiscoveryError(guard.diagnostic or code) from None
+    return guard, headers
 
-    summary = {"protocol_version": initialized.protocolVersion, "tools": list(tools.values())}
+
+@asynccontextmanager
+async def open_session(guard: DiscoveryGuard, headers: dict[str, str], *,
+                       transport=None) -> AsyncIterator[ClientSession]:
+    """Open an uninitialized SDK session bound to the guarded endpoint."""
+    target, authority = await pin_localhost(guard.endpoint)
+    guard.endpoint = target
+    guard.localhost_authority = authority
+    async with httpx.AsyncClient(
+        headers=headers, trust_env=False, follow_redirects=False,
+        cookies=CookieJar(policy=RejectCookies()), transport=transport,
+        event_hooks={"request": [guard.request], "response": [guard.response]},
+    ) as client:
+        async with streamable_http_client(str(target), http_client=client) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                yield session
+
+
+async def read_catalog(session: ClientSession) -> tuple[str, list[dict]]:
+    """Initialize the session and list every tool page without calling a tool."""
+    initialized = await session.initialize()
+    tools: dict[str, dict] = {}
+    catalog_size = 0
+    cursors: set[str] = set()
+    cursor = None
+    for _ in range(MAX_PAGES):
+        page = await session.list_tools(cursor=cursor)
+        for tool in page.tools:
+            if tool.name in tools or len(tools) >= MAX_TOOLS:
+                raise DiscoveryError("INVALID_TOOL_CATALOG")
+            entry = tool.model_dump(
+                mode="json", by_alias=True, exclude_none=True,
+                include={"name", "description", "inputSchema", "outputSchema", "annotations"},
+            )
+            catalog_size += len(json.dumps(entry))
+            if catalog_size > MAX_PAYLOAD:
+                raise DiscoveryError("CATALOG_TOO_LARGE")
+            tools[tool.name] = entry
+        cursor = page.nextCursor
+        if cursor is None:
+            return initialized.protocolVersion, list(tools.values())
+        if cursor in cursors:
+            raise DiscoveryError("INVALID_DISCOVERY_CURSOR")
+        cursors.add(cursor)
+    raise DiscoveryError("DISCOVERY_PAGE_LIMIT")
+
+
+def scan_catalog(guard: DiscoveryGuard, summary: dict) -> str:
+    """Serialize the catalog and fail closed when it carries a configured secret."""
     result = json.dumps(summary, indent=2)
     if len(result) > MAX_PAYLOAD:
         raise DiscoveryError("CATALOG_TOO_LARGE")
@@ -192,6 +208,19 @@ async def discover_tools(settings: Configuration, *, transport=None) -> str:
     if guard.diagnostic:
         raise DiscoveryError(guard.diagnostic)
     return result
+
+
+async def discover_tools(settings: Configuration, *, transport=None) -> str:
+    guard, headers = transport_guard(settings)
+    try:
+        async with asyncio.timeout(min(settings.discovery_timeout, settings.run_timeout)):
+            async with open_session(guard, headers, transport=transport) as session:
+                protocol_version, tools = await read_catalog(session)
+    except TimeoutError:
+        raise DiscoveryError(guard.diagnostic or "DISCOVERY_TIMEOUT") from None
+    except Exception as exc:
+        raise DiscoveryError(failure_code(exc, guard)) from None
+    return scan_catalog(guard, {"protocol_version": protocol_version, "tools": tools})
 
 
 def quiet_transport_logging() -> None:

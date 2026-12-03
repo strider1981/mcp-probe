@@ -72,9 +72,9 @@ def preflight(config: Path | None, server: str | None, *, auth: str | None = Non
         raise typer.Exit(2)
 
 
-def unavailable(component: str):
-    typer.echo(f"{component} is pending implementation.", err=True)
-    raise typer.Exit(2)
+def show_progress(line: str) -> None:
+    """Print one progress line with control characters removed."""
+    typer.echo("".join(char if char.isprintable() else " " for char in line)[:300], err=True)
 
 
 @app.command()
@@ -104,11 +104,25 @@ def run(objective: str = typer.Option(...), server: str | None = None,
         timeout: int | None = None, run_timeout: int | None = None, output: str | None = None,
         discovery_timeout: int | None = None, llm_timeout: int | None = None):
     """Investigate explicitly authorized tools."""
-    preflight(config, server, allow_tool=allow_tool, objective=objective, auth=auth,
-              token_env=token_env, header_env=header_env, provider=provider, model=model,
-              max_calls=max_calls, max_steps=max_steps, timeout=timeout, run_timeout=run_timeout,
-              output=output, discovery_timeout=discovery_timeout, llm_timeout=llm_timeout)
-    unavailable("Investigation")
+    settings = preflight(config, server, allow_tool=allow_tool, objective=objective, auth=auth,
+                         token_env=token_env, header_env=header_env, provider=provider, model=model,
+                         max_calls=max_calls, max_steps=max_steps, timeout=timeout,
+                         run_timeout=run_timeout, output=output,
+                         discovery_timeout=discovery_timeout, llm_timeout=llm_timeout)
+    from .agent import PreInvestigationError, execute
+    from .mcp_client import quiet_transport_logging
+
+    quiet_transport_logging()
+    try:
+        exit_code, directory = execute(settings, objective, progress=show_progress)
+    except (ConfigError, PreInvestigationError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    except ReportError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(3) from None
+    typer.echo(str(directory))
+    raise typer.Exit(exit_code)
 
 
 @app.command()
