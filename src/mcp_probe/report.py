@@ -1,15 +1,16 @@
 """Creates the run folder, writes the report files and re-checks saved runs.
 
-- `plan_run_dir`, `create_run_dir`, `create_fixture_run`: choose and create a fresh
+- `plan_run_dir`, `create_run_dir`, `create_fixture_run`: choose and create the
   folder for the run. `_reject_links` refuses paths that pass through symlinks.
 - `open_trace`: opens `evidence.jsonl` for writing (`open_fixture_trace` is the same).
 - `_write_artifacts`: writes each file to a temporary name first and then renames it.
 - `write_fixture_run`: writes the report files for the demo.
 - `write_run`: writes `run.json`, `report.json` and `report.md` for a live run and
-  returns the exit code. `_markdown` builds the readable report and `_escape` makes
+  returns the exit code. `_markdown` builds the readable report, `_code_block` shows
+  each call's arguments and result, and `_escape` makes
   untrusted text harmless.
-- `resolve_finding`: decides the final classification of a finding. It stays confirmed
-  only if a failed output-schema check supports it; otherwise it is downgraded.
+- `check_finding`: builds the finding for a failed output-schema check. Findings come
+  only from these checks, never from the model.
 - `inspect_run`: reads a saved run, confirms that the files agree with each other and
   returns the status, confirmed count and exit code. `_parse_object`, `_read_bounded`
   and `_validate_fixture_trace` are its helpers.
@@ -25,9 +26,12 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .checks import resolve_pointer
 from .config import Configuration
-from .models import CONFIRMED, Finding
+from .models import CONFIRMED
+
+
+MAX_REPORT_VALUE = 2000
+ARTIFACTS = ("run.json", "evidence.jsonl", "report.json", "report.md")
 
 
 class ReportError(ValueError):
@@ -40,21 +44,50 @@ def _reject_links(report_dir: Path) -> None:
             raise ReportError("Report output cannot traverse symlinks or junctions.")
 
 
+def _check_reusable(report_dir: Path) -> None:
+    """Allow an existing output only when it is empty or holds an earlier run.
+
+    This keeps a wrong `--output` from overwriting files in an unrelated folder.
+    """
+    if not report_dir.is_dir():
+        raise ReportError("Report output exists and is not a directory.")
+    names = {entry.name for entry in report_dir.iterdir()}
+    if names and not names & {"run.json", "evidence.jsonl"}:
+        raise ReportError("Report output exists and is not an earlier run directory.")
+
+
 def plan_run_dir(output: str | None) -> Path:
-    """Choose a fresh run directory without creating it: `--output`, or a unique one in reports/."""
+    """Choose the run directory without touching it: `--output`, or a unique one in reports/.
+
+    An existing `--output` is accepted only when it is empty or holds an earlier run.
+    """
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     report_dir = (Path(output) if output else Path("reports") / f"run-{stamp}-{uuid4().hex[:8]}").absolute()
     _reject_links(report_dir)
-    if report_dir.exists():
-        raise ReportError("Report output already exists; choose a new directory.")
+    try:
+        if report_dir.exists():
+            _check_reusable(report_dir)
+    except OSError:
+        raise ReportError("Cannot read report directory.") from None
     return report_dir
 
 
 def create_run_dir(report_dir: Path) -> None:
+    """Create the run directory, or clear the earlier run's files from an existing one.
+
+    All old artifacts are removed up front, so the folder never mixes two runs.
+    Other files in the folder are left as they are.
+    """
     try:
         _reject_links(report_dir)
         report_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        report_dir.mkdir(mode=0o700)
+        if report_dir.exists():
+            _check_reusable(report_dir)
+            for name in ARTIFACTS:
+                (report_dir / name).unlink(missing_ok=True)
+                (report_dir / f".{name}.tmp").unlink(missing_ok=True)
+        else:
+            report_dir.mkdir(mode=0o700)
     except OSError:
         raise ReportError("Cannot create report directory.") from None
 
@@ -214,57 +247,30 @@ def inspect_run(run_path: Path) -> tuple[str, int, int]:
     return status, confirmed, exit_code
 
 
-def resolve_finding(finding_id: str, proposal: Finding, evidence: dict[str, dict],
-                    checks: dict[str, dict], catalog: dict[str, dict]) -> dict[str, Any]:
-    """Turn a model proposal into a finding whose classification the controller assigns.
+def check_finding(finding_id: str, record: dict[str, Any], check: dict[str, Any]) -> dict[str, Any]:
+    """Build the finding for one failed output-schema check.
 
-    Only a failed deterministic output-schema check on cited evidence confirms a failure.
-    A basis that does not resolve against the catalog snapshot is omitted.
+    Findings come only from the controller's own checks, never from the model, so every
+    finding is a confirmed contract failure.
+
+    Args:
+        finding_id: The ID to give the finding, for example `F001`.
+        record: The recorded result on which the check failed.
+        check: The failed check.
+
+    Returns:
+        The finding as it is stored in `report.json`.
     """
-    evidence_ids = list(dict.fromkeys(proposal.evidence_ids))
-    cited = [evidence[evidence_id] for evidence_id in evidence_ids]
-    basis = proposal.expected_basis
-    confirmed = False
-    if basis is not None:
-        tool = catalog.get(basis.source_id, {})
-        field = {"input_schema": "inputSchema", "output_schema": "outputSchema",
-                 "tool_description": "description", "observed_comparison": "name"}.get(basis.source_type)
-        pointer = basis.pointer if field in {"inputSchema", "outputSchema"} else ""
-        cited_checks = [checks[check_id] for check_id in basis.check_ids]
-        if (field in tool and resolve_pointer(tool[field], pointer) and all(
-                check["tool"] == basis.source_id and check["evidence_id"] in evidence_ids
-                for check in cited_checks)):
-            confirmed = (basis.source_type == "output_schema" and bool(cited_checks)
-                         and all(check["passed"] is False for check in cited_checks))
-        else:
-            basis = None
-    classification = proposal.classification
-    downgrade_reason = None
-    if classification == CONFIRMED and not confirmed:
-        classification = "SUSPECTED_ANOMALY" if cited else "INCONCLUSIVE"
-        downgrade_reason = "NO_FAILING_DETERMINISTIC_CHECK"
-    replayable = bool(cited) and not any(item["arguments_truncated"] for item in cited)
+    observed = {"STRUCTURED_CONTENT_MISSING": "The result has no structured content.",
+                "SCHEMA_VIOLATION": "The structured result does not match the schema."}[check["detail"]]
     return {
         "id": finding_id,
-        "classification": classification,
-        "proposed_classification": proposal.classification,
-        "downgrade_reason": downgrade_reason,
-        "severity": proposal.severity,
-        "title": proposal.title,
-        "expected": proposal.expected,
-        "expected_basis": basis.model_dump() if basis else None,
-        "observed": proposal.observed,
-        "evidence_ids": evidence_ids,
-        "hypothesis": proposal.hypothesis,
-        "verification_limited": not confirmed and any(item["truncated"] for item in cited),
-        "reproduction": {
-            "status": "REPLAYABLE" if replayable else "INCOMPLETE",
-            "evidence_ids": evidence_ids,
-            "instructions": ("Replay the recorded calls in evidence.jsonl with authorized credentials."
-                             if replayable else
-                             "The recorded evidence or arguments are incomplete; an exact replay is not possible."),
-        },
-        "recommendation": proposal.recommendation,
+        "classification": CONFIRMED,
+        "title": f"{record['tool']}: result breaks the tool's declared output schema",
+        "expected": "A successful call returns structured content that matches the tool's outputSchema.",
+        "observed": observed,
+        "evidence_ids": [record["id"]],
+        "check_ids": [check["id"]],
     }
 
 
@@ -272,6 +278,20 @@ def _escape(value: Any) -> str:
     """Render untrusted text as inert single-line Markdown."""
     text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(value))
     return re.sub(r"([\\`*_{}\[\]()#+\-!|~:])", r"\\\1", html.escape(text, quote=False))
+
+
+def _code_block(value: Any) -> list[str]:
+    """Render untrusted data as JSON inside a code fence that the data cannot close.
+
+    The JSON is ASCII with control characters escaped, and the fence is made longer
+    than any run of backticks in it. Long values are cut; evidence.jsonl has the rest.
+    """
+    text = json.dumps(value, indent=2)
+    if len(text) > MAX_REPORT_VALUE:
+        text = text[:MAX_REPORT_VALUE] + "\n... (cut here; see evidence.jsonl)"
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [fence + "json", text, fence, ""]
 
 
 def _markdown(run: dict[str, Any], report: dict[str, Any], evidence: dict[str, dict]) -> str:
@@ -283,36 +303,54 @@ def _markdown(run: dict[str, Any], report: dict[str, Any], evidence: dict[str, d
         f"- Status: {report['run_status']} ({report['stop_reason']})",
         f"- Confirmed failures: {report['confirmed_failure_count']}",
         "- Counters: " + ", ".join(f"{name} {value}" for name, value in report["counters"].items()),
+        "", "## Model summary", "",
+        "_Written by the model when the run ended. It is the model's opinion, not a verified result._", "",
+        _escape(report["model_summary"]) if report["model_summary"] else "The model did not give a summary.",
         "", "## Plan", "",
     ]
     plan = run["plan"]
-    lines.extend([_escape(plan["strategy"]), ""] if plan else ["No plan was produced.", ""])
-    lines.extend(f"{index}. {_escape(step)}" for index, step in enumerate(plan["steps"] if plan else [], 1))
-    lines.extend(("", "## Findings", ""))
+    lines.extend([_escape(plan["strategy"]), ""] if plan else ["The model did not give a usable plan.", ""])
+    lines.extend(f"{index}. {_escape(planned['tool'])}: {_escape(planned['purpose']) or 'no purpose given'}"
+                 for index, planned in enumerate(plan["calls"] if plan else [], 1))
+    lines.extend(("", "## Findings", "",
+                  "_Raised by MCP Probe's own checks, not by the model._", ""))
     for finding in report["findings"]:
-        reproduction = finding["reproduction"]
         lines.extend((
             f"### {finding['id']} {_escape(finding['title'])}", "",
-            f"- Classification: {finding['classification']}"
-            + (f" (proposed {finding['proposed_classification']}, downgraded: {finding['downgrade_reason']})"
-               if finding["downgrade_reason"] else ""),
-            f"- Severity: {finding['severity']}",
-            f"- Expected: {_escape(finding['expected'])}",
-            f"- Observed: {_escape(finding['observed'])}",
-            f"- Evidence: {', '.join(finding['evidence_ids']) or 'none'}",
-            f"- Hypothesis: {_escape(finding['hypothesis'] or 'none')}",
-            f"- Reproduction: {reproduction['status']}. {reproduction['instructions']}",
-            f"- Verification limited: {'yes' if finding['verification_limited'] else 'no'}",
-            f"- Recommendation: {_escape(finding['recommendation'] or 'none')}", "",
+            f"- Classification: {finding['classification']}",
+            f"- Expected: {finding['expected']}",
+            f"- Observed: {finding['observed']}",
+            f"- Evidence: {', '.join(finding['evidence_ids'])} (check {', '.join(finding['check_ids'])})", "",
         ))
     if not report["findings"]:
-        lines.extend(("No findings were recorded.", ""))
-    lines.extend(("## Evidence", "", "| ID | Tool | Status | Duration (ms) | Truncated | Checks |",
+        lines.extend(("No result broke its tool's declared output schema.", ""))
+    lines.extend(("## Calls", "", "| ID | Tool | Status | Duration (ms) | Truncated | Checks |",
                   "|---|---|---|---:|---|---|"))
     for record in evidence.values():
         outcomes = ", ".join(f"{check['id']} {check['detail']}" for check in record["checks"]) or "none"
         lines.append(f"| {record['id']} | {_escape(record['tool'])} | {record['status']} | "
                      f"{record['duration_ms']} | {'yes' if record['truncated'] else 'no'} | {outcomes} |")
+    for record in evidence.values():
+        lines.extend(("", f"### {record['id']} {_escape(record['tool'])}: {record['status']}", "",
+                      f"Purpose: {_escape(record['purpose']) or 'none given'}", "", "Arguments:", ""))
+        lines.extend(_code_block(record["arguments"]))
+        lines.extend(("Result:", ""))
+        lines.extend(_code_block(record["result"]))
+        note = record.get("model_observation")
+        missing = record.get("model_observation_unavailable") or "the run stopped first"
+        lines.extend(("Model's observation:", "", _escape(note) if note else f"None ({missing}).", ""))
+    if report["refused_calls"]:
+        lines.extend(("", "## Refused calls", "", "Planned calls that MCP Probe did not send.", ""))
+        for item in report["refused_calls"]:
+            repeat = f", same as {item['repeats']}" if item.get("repeats") else ""
+            lines.extend((f"### {_escape(item['tool'])}: {item['code']}{repeat}", "", "Arguments:", ""))
+            lines.extend(_code_block(item["arguments"]))
+    if report["rejected_replies"]:
+        lines.extend(("", "## Rejected model replies", "",
+                      "Replies from the model that could not be used. The reply text is not kept.", "",
+                      "| Sequence | Code | Field | Reason |", "|---:|---|---|---|"))
+        lines.extend(f"| {item['sequence']} | {item['code']} | {_escape(item['path']) or 'none'} | "
+                     f"{_escape(item['reason']) or 'none'} |" for item in report["rejected_replies"])
     lines.extend(("", "## Limitations", ""))
     lines.extend(f"- {limitation}" for limitation in report["limitations"])
     return "\n".join(lines) + "\n"
@@ -327,13 +365,20 @@ def write_run(report_dir: Path, settings: Configuration, state: Any, trace: Any,
     auth = settings.server.auth
     limitations = [
         "A run with zero findings does not certify server correctness.",
-        "Findings other than confirmed contract failures are advisory model interpretations.",
+        "The model summary and the model's observations are the model's own reading and are not "
+        "checked. Only the findings are confirmed by MCP Probe.",
         "Evidence is bounded and sanitized; truncated results are marked.",
     ]
     if status != "completed":
         limitations.append(f"The investigation stopped early ({stop_reason}); coverage is partial.")
-    if stop_reason in {"TOOL_TIMEOUT", "RUN_TIMEOUT", "INTERRUPTED", "TRANSPORT_FAILURE"}:
-        limitations.append("A dispatched call without a recorded result has an unknown remote outcome.")
+    if stop_reason == "MODEL_OUTPUT_INVALID":
+        limitations.append("The model twice gave a plan that could not be used, so no tool was called. "
+                           "The rejected replies section shows what was wrong with each.")
+    if stop_reason == "MAX_CALLS":
+        limitations.append("The plan had more calls than --max-calls allows; the remaining calls were not run.")
+    if (stop_reason in {"RUN_TIMEOUT", "INTERRUPTED", "TRANSPORT_FAILURE"}
+            or any(record["status"] == "outcome_unknown" for record in trace.evidence.values())):
+        limitations.append("A call that was sent but has no recorded result has an unknown remote outcome.")
     summary = {"stop_reason": stop_reason, "counters": state.counters}
     run = {
         **summary, "schema_version": 1, "status": status, "objective": state.objective,
@@ -352,8 +397,13 @@ def write_run(report_dir: Path, settings: Configuration, state: Any, trace: Any,
     }
     report = {
         **summary, "schema_version": 1, "run_status": status, "exit_code": exit_code,
-        "confirmed_failure_count": confirmed, "findings": state.findings,
-        "checks": list(trace.checks.values()), "limitations": limitations,
+        "confirmed_failure_count": confirmed, "model_summary": state.summary, "findings": state.findings,
+        "calls": [{"id": record["id"], "tool": record["tool"], "status": record["status"],
+                   "model_observation": record.get("model_observation")}
+                  for record in trace.evidence.values()],
+        "checks": list(trace.checks.values()), "refused_calls": trace.denials,
+        "rejected_replies": trace.rejections,
+        "limitations": limitations,
     }
     artifacts = {
         "report.md": _markdown(run, report, trace.evidence),

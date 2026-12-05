@@ -67,7 +67,7 @@ class OllamaProvider:
     async def complete(self, system: str, content: str, schema: dict[str, Any]) -> str:
         body = {
             "model": self.model, "format": schema, "stream": False, "think": False,
-            "options": {"temperature": 0, "num_predict": 1024},
+            "options": {"temperature": 0, "num_predict": 4096},
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
         }
         try:

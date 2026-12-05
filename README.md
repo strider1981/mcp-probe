@@ -1,24 +1,27 @@
 # MCP Probe
 
-MCP Probe is a command line tool that checks whether the tools of an MCP server behave as they claim. You give it a server, a goal in plain words and the list of tools it may call. A local AI model then explores those tools the way a tester would: it makes a call, looks at the result and chooses the next call based on what it saw. At the end you get a report with the evidence for every finding.
+MCP Probe is a command line tool that checks whether the tools of an MCP server behave as they claim. You give it a server, a goal in plain words and the list of tools it may call. A local AI model works out which calls are needed to meet the goal. MCP Probe then runs those calls one by one, records what was sent and what came back, and asks the model to comment on each result. At the end you get a report of every call with its result and the model's observation.
 
 ```mermaid
 flowchart LR
     You["You<br/>goal + allowed tools"] --> Probe["MCP Probe<br/>(controller)"]
     Probe -- "1. list tools" --> Server["MCP server<br/>under test"]
-    Probe -- "2. what next?" --> Model["Local model<br/>(Ollama)"]
-    Model -- "3. suggested action" --> Probe
-    Probe -- "4. checked tool call" --> Server
+    Probe -- "2. tools + goal" --> Model["Local model<br/>(Ollama)"]
+    Model -- "3. list of calls" --> Probe
+    Probe -- "4. one checked call" --> Server
     Server -- "5. result" --> Probe
-    Probe -- "6. when done" --> Report["Report<br/>findings + evidence"]
+    Probe -- "6. result" --> Model
+    Model -- "7. observation" --> Probe
+    Probe -- "8. when done" --> Report["Report<br/>calls + results + observations"]
 ```
 
-Steps 2 to 5 repeat until the model finishes or a limit is reached.
+Steps 4 to 7 repeat for each call in the list, in order.
 
-The model only suggests; MCP Probe decides:
+The model plans and comments; MCP Probe runs the calls and decides what counts:
 
-- **Only allowed tools are called.** A call to any other tool, or with arguments that do not match the tool's input schema, is refused and logged.
-- **Findings need proof.** A finding is marked confirmed only when a tool's result breaks its own declared output schema. Everything else is reported as the model's opinion.
+- **Only allowed tools are called.** A planned call to any other tool, or with arguments that do not match the tool's input schema, is refused and logged, and the run moves on to the next call.
+- **A failed call does not stop the run.** The error is recorded and the next call is run.
+- **Findings need proof.** A finding is raised only by MCP Probe itself, when a tool's result breaks its own declared output schema. The model's observations and summary are reported as the model's opinion.
 - **Runs are bounded.** Limits on calls, model requests and time stop a run, and a partial report is still written.
 - **Secrets stay out.** Credentials are read from environment variables and sent only to the server. They are never shown to the model or written to the report.
 - **The model is local.** It runs on your machine through Ollama, so tool results are not sent to a cloud service.
@@ -202,22 +205,27 @@ mcp-probe discover --config probe.yaml --server https://staging.example.com/mcp 
 
 ## Investigate a server
 
-`mcp-probe run` is the main command. You give it a goal in plain words and the tools it may call. A local model then works towards that goal by calling those tools on the server, one call at a time, and MCP Probe writes a report of what was called, what came back and what looked wrong.
+`mcp-probe run` is the main command. You give it a goal in plain words and the tools it may call. A local model decides up front which calls are needed and with which values. MCP Probe runs them one at a time and writes a report of what was called, what came back and what the model made of it.
 
 It needs [Ollama](https://ollama.com) running on this machine with a model already downloaded (for example `ollama pull qwen3:8b`). The server address and authentication work exactly as described under [Discover tools](#discover-tools).
 
 What it does, in order:
 
 1. **Checks the settings.** Options, server address, credentials, the goal, the allowlist and the model are all checked before anything is sent.
-2. **Discovers the tools** on the server, as `discover` does. Every name in the allowlist must exist on the server, otherwise the run stops here with `UNKNOWN_ALLOWED_TOOL`.
-3. **Asks the model for a plan**: a short strategy and a few steps.
-4. **Loops, one action at a time.** The model sees the goal, the allowed tools, the plan, the results so far and the remaining budget, and picks one of three actions:
-   - `call_tool`: call an allowed tool with given arguments. MCP Probe checks the tool name against the allowlist and the arguments against the tool's input schema. If both pass, the call is sent once, with no retry, and the result is recorded as evidence (`E001`, `E002`, ...). If not, the call is refused, logged as a denial and never sent.
-   - `record_finding`: report something it noticed, pointing to the evidence.
-   - `finish`: stop, because the goal is answered.
-5. **Writes the report** when the model finishes or a limit stops the run.
+2. **Gets the tool list** from the server, as `discover` does. Every name in the allowlist must exist on the server, otherwise the run stops here with `UNKNOWN_ALLOWED_TOOL`.
+3. **Asks the model for the list of calls.** The model is given the allowed tools and your goal, and replies with a short strategy and every call it wants made: the tool, the argument values and the purpose. This list is fixed; the model cannot add calls later.
+4. **Runs the calls one by one**, in the order given. For each call MCP Probe:
+   - checks the tool name against the allowlist and the arguments against the tool's input schema, and refuses an exact repeat of an earlier call;
+   - sends the call once, with no retry, and logs the arguments and the result as evidence (`E001`, `E002`, ...);
+   - sends the result to the model, which replies with a short observation, and logs that observation;
+   - moves on to the next call.
+5. **Carries on after a failure.** A refused call, a tool error, a protocol error or a call that times out is logged and the next call is run. The same goes for a model that gives no usable observation.
+6. **Asks the model for a summary**: one short conclusion that answers your goal. This is one extra request, not counted in `--max-steps`.
+7. **Writes the report.**
 
 While it runs, progress lines go to stderr. At the end the report folder's path is printed to stdout.
+
+Because all calls are planned before the first one is made, the model cannot follow up on a surprising result with a new call. To dig further, run again with a goal that names the extra case.
 
 Only allow tools that are read-only and that you have reviewed yourself. A tool's own "read-only" annotation is just a claim made by the server. Each call is a real call on your account.
 
@@ -234,13 +242,13 @@ Only allow tools that are read-only and that you have reviewed yourself. A tool'
 | `--server URL` | Address of the MCP endpoint. Same rules as for `discover`. |
 | `--config PATH` | YAML file with any of these settings. Options on the command line override it. |
 | `--auth MODE`, `--token-env NAME`, `--header-env HEADER=NAME` | Authentication, exactly as for [`discover`](#authentication). |
-| `--max-calls N` | Most tool calls the model may attempt. Refused calls count too. Default `20`. |
-| `--max-steps N` | Most requests sent to the model. The plan and any repair of a bad reply count too. Default `30`. |
+| `--max-calls N` | Most planned calls that are run. Refused calls count too. The model is told this limit; if its list is longer, the rest are not run and the run ends as incomplete (`MAX_CALLS`). Default `20`. |
+| `--max-steps N` | Most requests sent to the model: one for the plan, one per result, plus any retry of a bad reply. Default `30`. |
 | `--timeout SECONDS` | Time limit for one tool call. Default `15`. |
 | `--llm-timeout SECONDS` | Time limit for one model request. Default `60`. |
 | `--run-timeout SECONDS` | Time limit for the whole run. Default `300`. |
 | `--discovery-timeout SECONDS` | Time limit for discovering the tools. Default `30`. |
-| `--output DIR` | Folder for the report. It must not exist yet. Without it, a new folder is created under `reports/`. |
+| `--output DIR` | Folder for the report. If it already holds an earlier run, that run's files are overwritten. A folder with other content and no earlier run is refused. Without this option, a new folder is created under `reports/`. |
 
 The Ollama address is `http://localhost:11434` by default. It can be changed only in the config file (`llm.base_url`) and must be on this machine.
 
@@ -305,14 +313,21 @@ The report folder holds four files:
 
 | File | Content |
 |---|---|
-| `report.md` | The readable report: plan, findings, a table of the evidence and the limitations. Start here. |
-| `report.json` | The same findings and checks for scripts, with the run status and exit code. |
+| `report.md` | The readable report: the model's summary, the plan, the findings, then every call with its arguments, result and the model's observation, followed by refused calls and the limitations. Start here. |
+| `report.json` | The same content for scripts: run status, exit code, findings, calls with the model's observations, refused calls and checks. |
 | `run.json` | The settings used (no secrets), the goal, the plan, the tool list and the counters. |
-| `evidence.jsonl` | One line per tool call or refusal, written as the run goes. |
+| `evidence.jsonl` | One line per call, refusal, model observation or rejected model reply, written as the run goes. |
 
-MCP Probe, not the model, decides how a finding is classified. A finding is `CONFIRMED_CONTRACT_FAILURE` only when it points to a tool result that broke that tool's own declared output schema. Every other finding (`SUSPECTED_ANOMALY`, `DOCUMENTATION_GAP`, `EXPECTED_BEHAVIOR`, `INCONCLUSIVE`) is the model's reading of the evidence and should be checked by a person. If the model claims a confirmed failure without such proof, the finding is downgraded and the report says so.
+Two kinds of statement appear in the report, and they carry different weight:
 
-A run can stop before the model finishes. The report then shows the reason, for example `MAX_CALLS`, `MAX_STEPS`, `RUN_TIMEOUT`, `TOOL_TIMEOUT`, `LLM_TIMEOUT`, `NO_PROGRESS` (the same call gave the same result three times), `MODEL_OUTPUT_INVALID`, `AUTH_FAILURE`, `TRANSPORT_FAILURE`, `SECRET_DETECTED` or `INTERRUPTED` (Ctrl+C). What was gathered up to that point is kept.
+- **Findings** come only from MCP Probe's own check: a successful call whose result does not match the tool's declared output schema. Each is a `CONFIRMED_CONTRACT_FAILURE` and makes the run exit with `1`.
+- **The model's observations and summary** are the model's own reading. MCP Probe does not check them, so confirm them against the recorded arguments and results. The model never sees images or other binary results, only their type and size.
+
+A tool error does not by itself raise a finding. It is shown in the call's status and result, and the model is asked to comment on it.
+
+When the model gives a reply that MCP Probe cannot use, it gets one chance to correct it. If the plan is unusable twice, the run stops with `MODEL_OUTPUT_INVALID` before any call is made. If an observation is unusable twice, or the model fails or times out, the call is marked as having no observation and the run moves on. The report lists what was wrong with each rejected reply (the reason and the field, never the reply text).
+
+A run can stop before all the planned calls are made. The report then shows the reason: `MAX_CALLS`, `MAX_STEPS`, `RUN_TIMEOUT`, `AUTH_FAILURE`, `TRANSPORT_FAILURE`, `SECRET_DETECTED`, `INTERRUPTED` (Ctrl+C), or a plan that could not be obtained (`MODEL_OUTPUT_INVALID`, `LLM_FAILURE`, `LLM_TIMEOUT`). What was gathered up to that point is kept.
 
 ### Exit codes
 
@@ -321,9 +336,9 @@ A run can stop before the model finishes. The report then shows the reason, for 
 | `0` | Completed, no confirmed failure. This does not certify the server. |
 | `1` | Completed with a confirmed failure. |
 | `2` | Configuration, connection, discovery or allowlist error before the model was involved. No report is written. |
-| `3` | Incomplete: a budget, deadline, repeated call, invalid model output, transport or auth failure, detected secret or interrupt stopped the run. The partial report keeps its findings. |
+| `3` | Incomplete: a budget, a deadline, an unusable plan, a transport or auth failure, a detected secret or an interrupt stopped the run before all planned calls were made. The partial report keeps what was gathered. |
 
-Result quality depends on the model. `llama3.2:3b` drives the loop but repeats calls and stops early; use a larger tool-capable model.
+Result quality depends on the model, which must produce the whole list of calls with valid arguments in one reply. Small models such as `llama3.2:3b` tend to repeat calls or add fields a tool does not have; use a larger model.
 
 ## Run and inspect the synthetic fixture
 

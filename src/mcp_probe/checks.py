@@ -9,8 +9,6 @@ These helpers give the same answer every time for the same input.
 - `validate`: checks data against a JSON Schema and returns `valid`, `invalid` or
   `unsupported`. `_bounded_local` first confirms the schema is small enough and refers
   only to itself.
-- `resolve_pointer`: tells whether a JSON Pointer points to something that really exists
-  in the document.
 """
 import json
 from decimal import Decimal, InvalidOperation
@@ -120,20 +118,3 @@ def validate(instance: Any, schema: Any) -> Verdict:
         return "valid" if validator_class(schema, registry=Registry()).is_valid(instance) else "invalid"
     except Exception:  # noqa: BLE001 - any validator failure is inconclusive, never permission
         return "unsupported"
-
-
-def resolve_pointer(document: Any, pointer: str) -> bool:
-    """Report whether an RFC 6901 JSON Pointer resolves inside the document."""
-    if pointer == "":
-        return True
-    if not pointer.startswith("/"):
-        return False
-    for token in pointer[1:].split("/"):
-        token = token.replace("~1", "/").replace("~0", "~")
-        if isinstance(document, dict) and token in document:
-            document = document[token]
-        elif isinstance(document, list) and token.isdigit() and int(token) < len(document):
-            document = document[int(token)]
-        else:
-            return False
-    return True
