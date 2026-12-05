@@ -1,5 +1,9 @@
 # MCP Probe
 
+<p align="center">
+  <img src="Probe_Droid_SWB.webp" alt="A probe droid" width="180">
+</p>
+
 MCP Probe is a command line tool that checks whether the tools of an MCP server behave as they claim. You give it a server, a goal in plain words and the list of tools it may call. A local AI model works out which calls are needed to meet the goal. MCP Probe then runs those calls one by one, records what was sent and what came back, and asks the model to comment on each result. At the end you get a report of every call with its result and the model's observation.
 
 ```mermaid
