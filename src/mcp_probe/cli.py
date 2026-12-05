@@ -1,3 +1,15 @@
+"""Command line entry point for `mcp-probe`.
+
+- `preflight`: combines the config file with the command line options and checks
+  everything before any network call is made.
+- `show_progress`: prints one cleaned-up progress line to stderr.
+- `discover`: lists the tools on a server without calling any of them.
+- `run`: investigates the allowed tools with the help of a local model and writes a report.
+- `demo`: runs the bundled sample scenario, which needs no outside server.
+- `report`: reads a saved run and prints its status.
+
+Each command exits with a code as explained in the README.
+"""
 import asyncio
 import json
 import time

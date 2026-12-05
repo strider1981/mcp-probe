@@ -1,3 +1,19 @@
+"""Creates the run folder, writes the report files and re-checks saved runs.
+
+- `plan_run_dir`, `create_run_dir`, `create_fixture_run`: choose and create a fresh
+  folder for the run. `_reject_links` refuses paths that pass through symlinks.
+- `open_trace`: opens `evidence.jsonl` for writing (`open_fixture_trace` is the same).
+- `_write_artifacts`: writes each file to a temporary name first and then renames it.
+- `write_fixture_run`: writes the report files for the demo.
+- `write_run`: writes `run.json`, `report.json` and `report.md` for a live run and
+  returns the exit code. `_markdown` builds the readable report and `_escape` makes
+  untrusted text harmless.
+- `resolve_finding`: decides the final classification of a finding. It stays confirmed
+  only if a failed output-schema check supports it; otherwise it is downgraded.
+- `inspect_run`: reads a saved run, confirms that the files agree with each other and
+  returns the status, confirmed count and exit code. `_parse_object`, `_read_bounded`
+  and `_validate_fixture_trace` are its helpers.
+"""
 import html
 import json
 import os

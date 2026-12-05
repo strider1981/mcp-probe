@@ -1,3 +1,12 @@
+"""Checks the server address and prepares the login headers.
+
+- `endpoint`: cleans up a URL and rejects unsafe ones. Remote servers must use HTTPS;
+  plain HTTP is allowed only for the local machine. It does no network call.
+- `validate_header_names`: makes sure custom credential headers are valid, not reserved
+  and not repeated.
+- `transport_headers`: reads the secret values from the named environment variables and
+  builds the headers to be sent to the server.
+"""
 import ipaddress
 import os
 import re

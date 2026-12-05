@@ -1,3 +1,16 @@
+"""The bundled demo: a small sample server and the fixed checks run against it.
+
+- `fixture_server`: builds a sample MCP server with two tools, `get_route` and
+  `get_distance_matrix`. In the faulty version the matrix tool returns kilometres
+  in place of metres.
+- `collect_route_observations`: calls both tools for the fixed pairs of places and
+  records each result. After the first pair it decides whether to check the second one.
+- `is_local_model_name`: checks that the model name looks like a local Ollama model.
+- `ollama_follow_up`: asks a local Ollama model for a yes/no on doing the second
+  comparison.
+- `route_finding`: compares the recorded distances and reports a finding only when two
+  different pairs disagree.
+"""
 import asyncio
 import json
 import math
@@ -20,6 +33,7 @@ LOCAL_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z
 
 
 class Distance(TypedDict):
+    """Reply of the sample tools: one distance value, `distance_meters`."""
     distance_meters: float
 
 

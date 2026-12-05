@@ -1,4 +1,17 @@
-"""Deterministic helpers: strict JSON parsing, canonical actions and bounded schema checks."""
+"""Deterministic helpers: strict JSON parsing, canonical actions and bounded schema checks.
+
+These helpers give the same answer every time for the same input.
+
+- `parse_strict`: reads JSON and rejects duplicate keys, NaN/Infinity and very big numbers
+  (`_number`, `_unique` and `_constant` are its small helpers).
+- `canonical`: converts a value into one fixed text form, so that two equal values can be
+  compared even if the key order or number format is different.
+- `validate`: checks data against a JSON Schema and returns `valid`, `invalid` or
+  `unsupported`. `_bounded_local` first confirms the schema is small enough and refers
+  only to itself.
+- `resolve_pointer`: tells whether a JSON Pointer points to something that really exists
+  in the document.
+"""
 import json
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal

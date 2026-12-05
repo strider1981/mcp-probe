@@ -1,4 +1,23 @@
-"""Sequential investigation controller. It owns budgets, policy and dispatch; the model proposes."""
+"""Sequential investigation controller. It owns budgets, policy and dispatch; the model proposes.
+
+Runs the live investigation one step at a time.
+
+- `execute`: the entry point. Runs one full investigation, writes the report and returns
+  the exit code and the report folder. `_session` and `_investigate` are its helpers for
+  opening the connection, discovering the tools and checking the allowlist.
+- `Controller.investigate`: the main loop. Asks the model for a plan, then for one action
+  at a time until it finishes or a limit is reached.
+- `Controller.ask`: sends one request to the model and allows one retry if the reply is
+  not proper. `parse_model` and `Controller.parse_action` check that reply.
+- `Controller.context`: prepares what the model gets to see (tools, plan, observations,
+  remaining budget).
+- `Controller.call_tool`: counts the attempt, refuses it if not permitted (`denial`),
+  otherwise sends it once (`dispatch`) and records the result with `output_checks`.
+- `Controller.record_finding`: saves a finding and ignores exact repeats.
+- `Controller.note_attempt`: stops the run if the same call keeps giving the same result.
+- `Controller.scan` and `guard_stop`: stop the run if a secret is spotted, and convert
+  connection problems into a stop reason.
+"""
 import asyncio
 import json
 import time
@@ -71,7 +90,15 @@ class Malformed(Exception):
 
 @dataclass
 class RunState:
-    """Everything the report needs; survives interruption of the event loop."""
+    """Everything the report needs; survives interruption of the event loop.
+
+    - `objective`: what the operator asked to be checked.
+    - `started`, `started_at`: when the run began (for timing and for display).
+    - `protocol_version`, `catalog`: what the server reported during discovery.
+    - `plan`, `findings`: the model's plan and the findings recorded so far.
+    - `stop_reason`: why the run ended.
+    - `counters`: running counts of model requests, tool attempts, denials and so on.
+    """
     objective: str
     started: float = field(default_factory=time.monotonic)
     started_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())

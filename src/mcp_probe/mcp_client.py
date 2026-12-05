@@ -1,3 +1,21 @@
+"""Safe connection to the MCP server and reading of its tool list.
+
+- `secret_patterns`: prepares the different forms (plain, hex, URL-encoded, base64) in
+  which a credential could show up, so that leaks can be caught.
+- `DiscoveryGuard`: watches every request and response. `request` allows only the
+  configured address, `response` rejects redirects, login failures and compressed
+  replies, `scan` looks for secrets and `error` remembers the first failure code.
+- `InspectedStream`: reads a response body within the size limit and scans it.
+- `RejectCookies.set_ok`: refuses all cookies.
+- `pin_localhost`: makes sure `localhost` really points to this machine only.
+- `transport_guard`: builds the credential headers and the guard together.
+- `open_session`: opens the guarded MCP session.
+- `read_catalog`: lists all the tools page by page, without calling any tool.
+- `scan_catalog`: converts the tool list to text and fails if it contains a secret.
+- `discover_tools`: does the complete discovery under one time limit.
+- `failure_code`: converts any error into a fixed, safe code.
+- `quiet_transport_logging`: switches off the noisy logs of the HTTP and MCP libraries.
+"""
 import asyncio
 import base64
 import ipaddress

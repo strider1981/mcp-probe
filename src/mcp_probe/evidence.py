@@ -1,4 +1,16 @@
-"""Incremental sanitized JSONL trace with evidence and check identifiers."""
+"""Incremental sanitized JSONL trace with evidence and check identifiers.
+
+This file keeps the running record of what happened during an investigation.
+
+- `bound`: returns the value as it is, or a cut-short text copy if it is too big to store.
+- `Trace._write`: adds a sequence number and time, scans the line for secrets and writes
+  it to the file immediately.
+- `Trace.denial`: notes a tool call that was refused. It gets no evidence ID.
+- `Trace.observation`: notes a tool call that was sent, with its result and checks, and
+  gives it an evidence ID (E001, E002, ...) and check IDs (C001, ...).
+- `Trace.context`: returns the latest observations that fit within the size limit for
+  the model, along with the IDs of the ones left out.
+"""
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime

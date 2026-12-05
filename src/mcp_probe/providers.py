@@ -1,4 +1,14 @@
-"""Model adapters. A provider returns raw response text; the controller validates it."""
+"""Model adapters. A provider returns raw response text; the controller validates it.
+
+Every provider has one method, `complete`, which takes the prompt and returns the reply.
+
+- `Provider.complete`: the common interface that every adapter follows.
+- `ScriptedProvider.complete`: gives back pre-decided replies one by one. Used in tests,
+  so no real model is required.
+- `OllamaProvider.complete`: sends the request to an Ollama server running on the same
+  machine, limits the reply size and returns the reply text. Any failure comes out as
+  a fixed `ModelError` code.
+"""
 import asyncio
 import inspect
 import json
