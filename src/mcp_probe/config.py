@@ -14,6 +14,9 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
 
+ENV_NAME = r"^[A-Za-z_][A-Za-z0-9_]*$"
+
+
 class ConfigError(ValueError):
     pass
 
@@ -36,7 +39,7 @@ class Settings(BaseModel):
 
 class EnvironmentRef(Settings):
     """Name of an environment variable (`env`) that holds a secret. The secret itself is never kept here."""
-    env: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    env: str = Field(pattern=ENV_NAME)
 
 
 class NoAuth(Settings):
@@ -48,7 +51,7 @@ class BearerAuth(Settings):
     """Login with a bearer token. `token_env` is the environment variable holding the token
     (`MCP_PROBE_TOKEN` if not given)."""
     type: Literal["bearer"]
-    token_env: str = Field(default="MCP_PROBE_TOKEN", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    token_env: str = Field(default="MCP_PROBE_TOKEN", pattern=ENV_NAME)
 
 
 class HeaderAuth(Settings):
