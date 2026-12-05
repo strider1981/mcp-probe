@@ -4,7 +4,7 @@
   everything before any network call is made.
 - `show_progress`: prints one cleaned-up progress line to stderr.
 - `discover`: lists the tools on a server without calling any of them.
-- `run`: investigates the allowed tools with the help of a local model and writes a report.
+- `run`: gets a list of tool calls from a local model, runs them one by one and writes a report.
 - `demo`: runs the bundled sample scenario, which needs no outside server.
 - `report`: reads a saved run and prints its status.
 
@@ -185,9 +185,10 @@ def run(objective: str = typer.Option(...), server: str | None = None,
         discovery_timeout: int | None = None, llm_timeout: int | None = None):
     """Investigate explicitly authorized tools.
     \f
-    Discovers the tools, then lets a local Ollama model choose one action at a time
-    within the given limits. Progress goes to stderr and the report folder path is
-    printed to stdout at the end.
+    Discovers the tools and asks a local Ollama model for the full list of calls to
+    make. Runs those calls one by one, records each result and the model's observation
+    on it, and carries on if a call fails. Progress goes to stderr and the report
+    folder path is printed to stdout at the end.
 
     Exit codes: 0 completed with no confirmed failure, 1 completed with a confirmed
     failure, 2 failed before the model was involved, 3 stopped early or the report
@@ -207,7 +208,8 @@ def run(objective: str = typer.Option(...), server: str | None = None,
         max_steps: Maximum number of model requests.
         timeout: Time limit for one tool call, in seconds.
         run_timeout: Time limit for the whole run, in seconds.
-        output: Report folder. It must not exist already.
+        output: Report folder. An earlier run in it is overwritten; a folder with
+            other content and no earlier run is refused.
         discovery_timeout: Time limit for discovery, in seconds.
         llm_timeout: Time limit for one model request, in seconds.
     """
