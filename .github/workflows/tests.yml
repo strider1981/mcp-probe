@@ -16,6 +16,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install '.[test]'
+      # Locked, hash-checked wheels only, so no dependency setup script runs.
+      - run: python -m pip install --only-binary :all: --require-hashes -r requirements.txt
+      # Build the project offline with the locked setuptools; nothing else is resolved.
+      - run: python -m pip install --only-binary :all: --no-deps --no-index --no-build-isolation .
+      # Fails when requirements.txt no longer satisfies pyproject.toml.
+      - run: python -m pip check
       - run: mcp-probe --help
       - run: python -m pytest

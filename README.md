@@ -51,6 +51,20 @@ python -m pytest tests/test_run.py        # one file
 python -m pytest -k secret                # tests whose name matches a word
 ```
 
+`requirements.txt` is the lock file: every runtime, test and build dependency pinned to an exact version with hashes. CI installs from it. After changing the dependencies in `pyproject.toml`, regenerate it with [uv](https://docs.astral.sh/uv/) and commit the result:
+
+```sh
+printf 'setuptools>=77\n' | uv pip compile pyproject.toml - --extra test --universal \
+  --generate-hashes --python-version 3.11 -o requirements.txt
+```
+
+To install exactly what CI installs:
+
+```sh
+python -m pip install --only-binary :all: --require-hashes -r requirements.txt
+python -m pip install --only-binary :all: --no-deps --no-index --no-build-isolation .
+```
+
 For a quick end-to-end check, run the offline demo described in [Run and inspect the synthetic fixture](#run-and-inspect-the-synthetic-fixture).
 
 Activate the virtual environment in each new terminal before using `mcp-probe`.
@@ -186,34 +200,119 @@ mcp-probe discover --config probe.yaml --server https://staging.example.com/mcp 
   --auth headers --header-env X-Api-Key=MCP_PROBE_STAGING_KEY
 ```
 
-## Run and inspect the synthetic fixture
-
-```sh
-mcp-probe demo --scenario route-units
-mcp-probe demo --scenario route-units --clean
-mcp-probe report --run reports/<run-id>/run.json
-```
-
-The scripted demo calls the bundled synthetic MCP server in-process. It needs no external server or model. Each invocation prints its report directory. The faulty case exits `1` with a confirmed fixture failure. The clean case exits `0`. Offline inspection returns the saved run’s validated exit code.
-
-With Ollama running on `127.0.0.1:11434`, add `--provider ollama --model qwen2.5:0.5b` to either demo command. The model sees the first pair of synthetic distances and their comparison result, then chooses whether to request a second predefined comparison. The fixture rule determines the finding. If the model request fails, the demo retains the first two observations and exits `3`. See the [local smoke test results](docs/ollama-smoke-test.md).
-
 ## Investigate a server
 
+`mcp-probe run` is the main command. You give it a goal in plain words and the tools it may call. A local model then works towards that goal by calling those tools on the server, one call at a time, and MCP Probe writes a report of what was called, what came back and what looked wrong.
+
+It needs [Ollama](https://ollama.com) running on this machine with a model already downloaded (for example `ollama pull qwen3:8b`). The server address and authentication work exactly as described under [Discover tools](#discover-tools).
+
+What it does, in order:
+
+1. **Checks the settings.** Options, server address, credentials, the goal, the allowlist and the model are all checked before anything is sent.
+2. **Discovers the tools** on the server, as `discover` does. Every name in the allowlist must exist on the server, otherwise the run stops here with `UNKNOWN_ALLOWED_TOOL`.
+3. **Asks the model for a plan**: a short strategy and a few steps.
+4. **Loops, one action at a time.** The model sees the goal, the allowed tools, the plan, the results so far and the remaining budget, and picks one of three actions:
+   - `call_tool`: call an allowed tool with given arguments. MCP Probe checks the tool name against the allowlist and the arguments against the tool's input schema. If both pass, the call is sent once, with no retry, and the result is recorded as evidence (`E001`, `E002`, ...). If not, the call is refused, logged as a denial and never sent.
+   - `record_finding`: report something it noticed, pointing to the evidence.
+   - `finish`: stop, because the goal is answered.
+5. **Writes the report** when the model finishes or a limit stops the run.
+
+While it runs, progress lines go to stderr. At the end the report folder's path is printed to stdout.
+
+Only allow tools that are read-only and that you have reviewed yourself. A tool's own "read-only" annotation is just a claim made by the server. Each call is a real call on your account.
+
+### Options
+
+`--objective` is always required. `--server`, `--allow-tool` and `--model` are required unless a config file supplies them.
+
+| Option | Meaning |
+|---|---|
+| `--objective TEXT` | What to investigate, in plain words. Required. |
+| `--allow-tool NAME` | A tool the model may call. Use the exact name from `discover` and repeat the option for each tool. At least one is required. |
+| `--model NAME` | The Ollama model to use, for example `qwen3:8b`. Required. |
+| `--provider NAME` | Model provider. Only `ollama` works for live runs, and it is the default. |
+| `--server URL` | Address of the MCP endpoint. Same rules as for `discover`. |
+| `--config PATH` | YAML file with any of these settings. Options on the command line override it. |
+| `--auth MODE`, `--token-env NAME`, `--header-env HEADER=NAME` | Authentication, exactly as for [`discover`](#authentication). |
+| `--max-calls N` | Most tool calls the model may attempt. Refused calls count too. Default `20`. |
+| `--max-steps N` | Most requests sent to the model. The plan and any repair of a bad reply count too. Default `30`. |
+| `--timeout SECONDS` | Time limit for one tool call. Default `15`. |
+| `--llm-timeout SECONDS` | Time limit for one model request. Default `60`. |
+| `--run-timeout SECONDS` | Time limit for the whole run. Default `300`. |
+| `--discovery-timeout SECONDS` | Time limit for discovering the tools. Default `30`. |
+| `--output DIR` | Folder for the report. It must not exist yet. Without it, a new folder is created under `reports/`. |
+
+The Ollama address is `http://localhost:11434` by default. It can be changed only in the config file (`llm.base_url`) and must be on this machine.
+
+### Examples
+
+A local server with no authentication:
+
 ```sh
+mcp-probe run \
+  --server http://127.0.0.1:8000/mcp \
+  --objective "Check that get_route returns a distance for valid places" \
+  --allow-tool get_route \
+  --model qwen3:8b
+```
+
+A remote server with an API key header, two tools, a tighter budget and a named report folder:
+
+```sh
+export MCP_PROBE_KEY=...
 mcp-probe run \
   --server https://example.com/mcp --auth headers --header-env X-Api-Key=MCP_PROBE_KEY \
   --objective "Check that the route and matrix tools report consistent distances" \
   --allow-tool get_route --allow-tool get_distance_matrix \
-  --model qwen3:8b --max-calls 20 --output reports/route-check
+  --model qwen3:8b --max-calls 10 --run-timeout 120 \
+  --output reports/route-check
+```
+
+The same run with the settings kept in a file, so that only the goal changes between runs:
+
+```yaml
+# probe.yaml
+server:
+  url: https://example.com/mcp
+  auth:
+    type: headers
+    headers:
+      X-Api-Key:
+        env: MCP_PROBE_KEY
+llm:
+  model: qwen3:8b
+allow_tool: [get_route, get_distance_matrix]
+max_calls: 10
+run_timeout: 120
+```
+
+```sh
+mcp-probe run --config probe.yaml \
+  --objective "Check that the route and matrix tools report consistent distances"
+```
+
+`--allow-tool` on the command line replaces the file's list. If `--server` points to a different address from the one in the file, both `--auth` and `--allow-tool` must be given again.
+
+Read a finished run again later, without any network call:
+
+```sh
 mcp-probe report --run reports/route-check/run.json
 ```
 
-`run` needs a local Ollama server and a downloaded model. It discovers the catalog, asks the model for a plan, then executes one model-chosen action at a time: `call_tool`, `record_finding` or `finish`. Only allowlisted tools are callable, and only with arguments that pass the tool's input schema; everything else is logged as a denial and never sent. Allowlist read-only tools you have reviewed yourself: annotations are advisory.
+### What you get
 
-The run directory holds `run.json`, `evidence.jsonl`, `report.json` and `report.md`. `--output` must name a directory that does not exist yet; without it a unique directory is created under `reports/`. Progress goes to stderr and the directory path to stdout.
+The report folder holds four files:
 
-The controller, not the model, classifies findings. A finding is confirmed only when it cites a failed output-schema check on its own evidence. Every other finding is an advisory model interpretation, and an unsupported confirmation is downgraded.
+| File | Content |
+|---|---|
+| `report.md` | The readable report: plan, findings, a table of the evidence and the limitations. Start here. |
+| `report.json` | The same findings and checks for scripts, with the run status and exit code. |
+| `run.json` | The settings used (no secrets), the goal, the plan, the tool list and the counters. |
+| `evidence.jsonl` | One line per tool call or refusal, written as the run goes. |
+
+MCP Probe, not the model, decides how a finding is classified. A finding is `CONFIRMED_CONTRACT_FAILURE` only when it points to a tool result that broke that tool's own declared output schema. Every other finding (`SUSPECTED_ANOMALY`, `DOCUMENTATION_GAP`, `EXPECTED_BEHAVIOR`, `INCONCLUSIVE`) is the model's reading of the evidence and should be checked by a person. If the model claims a confirmed failure without such proof, the finding is downgraded and the report says so.
+
+A run can stop before the model finishes. The report then shows the reason, for example `MAX_CALLS`, `MAX_STEPS`, `RUN_TIMEOUT`, `TOOL_TIMEOUT`, `LLM_TIMEOUT`, `NO_PROGRESS` (the same call gave the same result three times), `MODEL_OUTPUT_INVALID`, `AUTH_FAILURE`, `TRANSPORT_FAILURE`, `SECRET_DETECTED` or `INTERRUPTED` (Ctrl+C). What was gathered up to that point is kept.
 
 ### Exit codes
 
@@ -225,3 +324,15 @@ The controller, not the model, classifies findings. A finding is confirmed only 
 | `3` | Incomplete: a budget, deadline, repeated call, invalid model output, transport or auth failure, detected secret or interrupt stopped the run. The partial report keeps its findings. |
 
 Result quality depends on the model. `llama3.2:3b` drives the loop but repeats calls and stops early; use a larger tool-capable model.
+
+## Run and inspect the synthetic fixture
+
+```sh
+mcp-probe demo --scenario route-units
+mcp-probe demo --scenario route-units --clean
+mcp-probe report --run reports/<run-id>/run.json
+```
+
+The scripted demo calls the bundled synthetic MCP server in-process. It needs no external server or model. Each invocation prints its report directory. The faulty case exits `1` with a confirmed fixture failure. The clean case exits `0`. Offline inspection returns the saved run’s validated exit code.
+
+With Ollama running on `127.0.0.1:11434`, add `--provider ollama --model qwen2.5:0.5b` to either demo command. The model sees the first pair of synthetic distances and their comparison result, then chooses whether to request a second predefined comparison. The fixture rule determines the finding. If the model request fails, the demo retains the first two observations and exits `3`. See the [local smoke test results](docs/ollama-smoke-test.md).
