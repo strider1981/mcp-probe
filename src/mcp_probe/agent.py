@@ -39,7 +39,8 @@ from .mcp_client import (DiscoveryError, DiscoveryGuard, failure_code, open_sess
                          scan_catalog, transport_guard)
 from .models import OBSERVATION_SCHEMA, PLAN_SCHEMA, SUMMARY_SCHEMA, Observation, Plan, PlannedCall, Summary
 from .providers import ModelError, OllamaProvider, Provider
-from .report import ReportError, check_finding, create_run_dir, open_trace, plan_run_dir, write_run
+from .report import (ReportError, calls_table, check_finding, create_run_dir, open_trace, plan_run_dir,
+                     write_run)
 
 FINALIZATION_RESERVE = 5.0
 AUTH_DIAGNOSTICS = {"AUTH_REQUIRED_OR_INVALID", "ACCESS_DENIED"}
@@ -62,11 +63,15 @@ PLAN_TASK = (
 )
 OBSERVATION_TASK = (
     "The controller has run the call named in current_call; its result is the entry with that id "
-    "in observations. Write a short observation for the operator: did the call succeed, does the "
-    "result match what the tool's description and schemas promise, and is anything unexpected or "
-    "relevant to the objective, including differences from earlier calls. A status other than ok "
-    "means the call failed; say what the error indicates. " + BINARY_NOTE +
-    'Reply as {"observation": string}.'
+    "in observations. Judge the result itself, not only whether the call went through. Check the "
+    "values against the arguments sent, the tool's description and schemas, the purpose of the "
+    "call, plain common sense (units, ranges, signs, empty or missing data) and the results of "
+    "earlier calls. Give a verdict: \"ok\" when the result looks correct, \"suspect\" when the call "
+    "failed or a value looks wrong, inconsistent or not what the tool promises, \"unclear\" when "
+    "you cannot judge it. In observation, say what you checked and name the exact value that led "
+    "to the verdict. A status other than ok means the call failed; say what the error indicates. "
+    + BINARY_NOTE +
+    'Reply as {"verdict": "ok" | "suspect" | "unclear", "observation": string}.'
 )
 SUMMARY_TASK = (
     "The investigation has ended; stop_reason says why. Write a short conclusion for the operator "
@@ -351,7 +356,8 @@ class Controller:
             self.trace.model_observation(record["id"], None, str(stop))
             self.progress(f"{record['id']} no model observation: {stop}")
             return
-        self.trace.model_observation(record["id"], reply.observation)
+        self.trace.model_observation(record["id"], reply.observation, verdict=reply.verdict)
+        self.progress(f"{record['id']} model verdict: {reply.verdict}")
         self.state.counters["model_observations"] += 1
 
     async def dispatch(self, tool: str, arguments: dict[str, Any],
@@ -499,7 +505,10 @@ async def _session(settings: Configuration, state: RunState, provider: Provider,
 
 def execute(settings: Configuration, objective: str, *, provider: Provider | None = None,
             transport: Any = None, progress: Callable[[str], None] = lambda _: None) -> tuple[int, Path]:
-    """Run one investigation and write its report. Returns the exit code and report directory."""
+    """Run one investigation and write its report. Returns the exit code and report directory.
+
+    Once the report is written, the Calls table is also sent to `progress`, line by line.
+    """
     try:
         directory = plan_run_dir(settings.output)
         guard, headers = transport_guard(settings)
@@ -522,6 +531,9 @@ def execute(settings: Configuration, objective: str, *, provider: Provider | Non
         if stream is not None:
             stream.close()
     try:
-        return write_run(directory, settings, state, run["trace"], guard), directory
+        exit_code = write_run(directory, settings, state, run["trace"], guard)
     except DiscoveryError:
         raise ReportError("SECRET_DETECTED") from None
+    for line in calls_table(run["trace"].evidence):
+        progress(line)
+    return exit_code, directory

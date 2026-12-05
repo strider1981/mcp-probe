@@ -3,18 +3,19 @@
 This file defines the shape of the replies we accept from the AI model.
 
 - `Plan`, `PlannedCall`: the model's strategy and the full list of tool calls it wants run.
-- `Observation`: the model's short remark on the result of one call.
+- `Observation`: the model's verdict and short remark on the result of one call.
 - `Summary`: the short closing note asked from the model when a run ends.
 - `PLAN_SCHEMA`, `OBSERVATION_SCHEMA`, `SUMMARY_SCHEMA`: the JSON schemas sent to the model
   so that it replies in the proper format.
 """
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 Text = Annotated[str, Field(min_length=1, max_length=2000)]
 CONFIRMED = "CONFIRMED_CONTRACT_FAILURE"
 MAX_PLANNED_CALLS = 50
+Verdict = Literal["ok", "suspect", "unclear"]
 
 
 class ModelOutput(BaseModel):
@@ -36,7 +37,12 @@ class Plan(ModelOutput):
 
 
 class Observation(ModelOutput):
-    """The model's remark on the result of one call: one short `observation` text."""
+    """The model's remark on the result of one call.
+
+    `verdict` says whether the result looks right (`ok`), looks wrong (`suspect`) or cannot
+    be judged (`unclear`). `observation` gives the reason in a few lines.
+    """
+    verdict: Verdict
     observation: Text
 
 
@@ -60,8 +66,9 @@ PLAN_SCHEMA = {
 }
 OBSERVATION_SCHEMA = {
     "type": "object",
-    "properties": {"observation": {"type": "string"}},
-    "required": ["observation"],
+    "properties": {"verdict": {"type": "string", "enum": ["ok", "suspect", "unclear"]},
+                   "observation": {"type": "string"}},
+    "required": ["verdict", "observation"],
 }
 SUMMARY_SCHEMA = {
     "type": "object",

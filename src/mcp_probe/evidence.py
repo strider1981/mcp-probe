@@ -7,7 +7,8 @@ This file keeps the running record of what happened during an investigation.
   it to the file immediately.
 - `Trace.denial`: notes a tool call that was refused, with its arguments. It gets no
   evidence ID. For a refused repeat it notes which earlier call it was a copy of.
-- `Trace.model_observation`: notes what the model said about one result, or why it said nothing.
+- `Trace.model_observation`: notes the model's verdict and remark on one result, or why it
+  gave none.
 - `Trace.rejected_reply`: notes a model reply that could not be used, with the reason code
   and the field at fault. The reply text itself is never kept.
 - `Trace.observation`: notes a tool call that was sent, with its result and checks, and
@@ -67,17 +68,21 @@ class Trace:
             "type": "denial", "tool": tool, "code": code, "arguments": stored,
             "arguments_truncated": truncated, **({"repeats": repeats} if repeats else {})}))
 
-    def model_observation(self, evidence_id: str, text: str | None, unavailable: str | None = None) -> None:
-        """Log the model's observation on one recorded result, or why there is none.
+    def model_observation(self, evidence_id: str, text: str | None, unavailable: str | None = None,
+                          verdict: str | None = None) -> None:
+        """Log the model's verdict and observation on one recorded result, or why there is none.
 
         Args:
             evidence_id: The result the observation is about.
             text: The model's observation, or None when it gave none.
             unavailable: The reason code when there is no observation.
+            verdict: The model's verdict on the result: `ok`, `suspect` or `unclear`.
         """
-        self._write({"type": "model_observation", "evidence_id": evidence_id, "text": text,
+        self._write({"type": "model_observation", "evidence_id": evidence_id, "verdict": verdict,
+                     "text": text,
                      **({"unavailable": unavailable} if unavailable else {})})
         self.evidence[evidence_id]["model_observation"] = text
+        self.evidence[evidence_id]["model_verdict"] = verdict
         self.evidence[evidence_id]["model_observation_unavailable"] = unavailable
 
     def rejected_reply(self, code: str, path: str = "", reason: str = "") -> None:
@@ -118,6 +123,7 @@ class Trace:
                     ("id", "tool", "arguments", "status", "result", "truncated", "checks")}
             if record.get("model_observation"):
                 item["model_observation"] = record["model_observation"]
+                item["model_verdict"] = record["model_verdict"]
             size += len(json.dumps(item))
             if size > MAX_CONTEXT:
                 break

@@ -25,7 +25,7 @@ TOOLS = [
      "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}},
 ]
 METERS = {("A", "B"): 5200, ("C", "D"): 8700}
-NOTE = {"observation": "The call succeeded and returned a distance."}
+NOTE = {"verdict": "ok", "observation": "The call succeeded and returned a distance."}
 SUMMARY = {"summary": "Route and matrix disagree for A to B. <b>Not</b> checked: C to D."}
 
 
@@ -103,7 +103,7 @@ def results(trace):
 
 
 def test_planned_calls_run_in_order_with_a_model_observation_after_each(tmp_path):
-    second = {"observation": "Matrix returns 5.2 where route returned 5200."}
+    second = {"verdict": "suspect", "observation": "Matrix returns 5.2 where route returned 5200."}
     exit_code, report, trace, server, provider = investigate(
         tmp_path, [call("get_route"), call("get_distance_matrix")], [NOTE, second, SUMMARY])
     assert [item["name"] for item in server.calls] == ["get_route", "get_distance_matrix"]
@@ -115,8 +115,12 @@ def test_planned_calls_run_in_order_with_a_model_observation_after_each(tmp_path
     assert trace[0]["purpose"] == "Check get_route for A to B"
     assert trace[3]["text"] == second["observation"]
     assert report["calls"] == [
-        {"id": "E001", "tool": "get_route", "status": "ok", "model_observation": NOTE["observation"]},
-        {"id": "E002", "tool": "get_distance_matrix", "status": "ok", "model_observation": second["observation"]}]
+        {"id": "E001", "tool": "get_route", "status": "ok", "model_verdict": "ok",
+         "model_observation": NOTE["observation"]},
+        {"id": "E002", "tool": "get_distance_matrix", "status": "ok", "model_verdict": "suspect",
+         "model_observation": second["observation"]}]
+    assert report["suspect_results"] == ["E002"]
+    assert report["exit_code"] == 0
     assert (exit_code, report["run_status"], report["stop_reason"]) == (0, "completed", "COMPLETED")
     assert report["counters"] == {
         "model_requests": 3, "repairs": 0, "malformed_outputs": 0, "tool_attempts": 2,
@@ -253,6 +257,7 @@ async def hang(request):
 
 @pytest.mark.parametrize("replies, code", [
     (["not json", {"observation": ""}, NOTE], "MODEL_OUTPUT_INVALID"),
+    ([{"verdict": "wrong", "observation": "x"}, {"observation": "no verdict"}, NOTE], "MODEL_OUTPUT_INVALID"),
     ([ModelError("LLM_FAILURE"), NOTE], "LLM_FAILURE"),
     ([hang, NOTE], "LLM_TIMEOUT"),
 ])
@@ -405,12 +410,24 @@ def test_ollama_provider_returns_content_and_sanitizes_failures():
 
 
 def test_report_shows_each_call_with_arguments_result_and_model_observation(tmp_path):
-    investigate(tmp_path, [call("get_route")], [{"observation": "Looks <i>fine</i>."}])
+    investigate(tmp_path, [call("get_route")], [{"verdict": "suspect", "observation": "Looks <i>fine</i>."}])
     markdown = (tmp_path / "run" / "report.md").read_text()
     assert "### E001 get\\_route: ok" in markdown
     assert '"origin": "A"' in markdown
     assert '"distance_meters": 5200' in markdown
     assert "Looks &lt;i&gt;fine&lt;/i&gt;." in markdown
+    assert "Model's observation (verdict: suspect):" in markdown
+    assert "- Results the model found suspect: E001 (the model's opinion, not confirmed)" in markdown
+
+
+def test_calls_table_is_sent_to_progress_after_the_report_is_written(tmp_path):
+    lines = []
+    execute(settings(tmp_path), "objective", provider=ScriptedProvider([plan(call("get_route")), NOTE]),
+            transport=FakeServer().transport, progress=lines.append)
+    header, rule, row = lines[-3:]
+    assert header.split()[:3] == ["ID", "Tool", "Status"] and set(rule) == {"-", " "}
+    assert row.split()[:3] == ["E001", "get_route", "ok"] and row.endswith("ok")
+    assert header.index("Status") == row.index("ok")
 
 
 def test_report_keeps_hostile_result_text_inside_its_code_fence(tmp_path):

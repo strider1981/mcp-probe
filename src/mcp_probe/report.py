@@ -9,6 +9,8 @@
   returns the exit code. `_markdown` builds the readable report, `_code_block` shows
   each call's arguments and result, and `_escape` makes
   untrusted text harmless.
+- `call_rows`: the rows of the Calls table, shared by `report.md` and the terminal.
+  `calls_table` lays them out as plain aligned text for the terminal.
 - `check_finding`: builds the finding for a failed output-schema check. Findings come
   only from these checks, never from the model.
 - `inspect_run`: reads a saved run, confirms that the files agree with each other and
@@ -294,6 +296,31 @@ def _code_block(value: Any) -> list[str]:
     return [fence + "json", text, fence, ""]
 
 
+CALL_COLUMNS = ("ID", "Tool", "Status", "Duration (ms)", "Truncated", "Checks", "Model's verdict")
+
+
+def call_rows(evidence: dict[str, dict]) -> list[tuple[str, ...]]:
+    """One row per sent call, in the order of `CALL_COLUMNS`. The tool name is not escaped."""
+    return [(record["id"], record["tool"], record["status"], str(record["duration_ms"]),
+             "yes" if record["truncated"] else "no",
+             ", ".join(f"{check['id']} {check['detail']}" for check in record["checks"]) or "none",
+             record.get("model_verdict") or "none")
+            for record in evidence.values()]
+
+
+def calls_table(evidence: dict[str, dict]) -> list[str]:
+    """The Calls table as aligned plain-text lines for the terminal; empty when no call was sent."""
+    rows = call_rows(evidence)
+    if not rows:
+        return []
+    table = [CALL_COLUMNS, *(tuple(re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", cell) for cell in row)
+                             for row in rows)]
+    widths = [max(len(row[index]) for row in table) for index in range(len(CALL_COLUMNS))]
+    lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+             for row in table]
+    return [lines[0], "  ".join("-" * width for width in widths), *lines[1:]]
+
+
 def _markdown(run: dict[str, Any], report: dict[str, Any], evidence: dict[str, dict]) -> str:
     lines = [
         "# MCP Probe report", "",
@@ -302,6 +329,8 @@ def _markdown(run: dict[str, Any], report: dict[str, Any], evidence: dict[str, d
         f"- Model: {_escape(run['config']['llm']['model'])} ({_escape(run['config']['llm']['provider'])})",
         f"- Status: {report['run_status']} ({report['stop_reason']})",
         f"- Confirmed failures: {report['confirmed_failure_count']}",
+        "- Results the model found suspect: " + (", ".join(report["suspect_results"]) or "none")
+        + " (the model's opinion, not confirmed)",
         "- Counters: " + ", ".join(f"{name} {value}" for name, value in report["counters"].items()),
         "", "## Model summary", "",
         "_Written by the model when the run ended. It is the model's opinion, not a verified result._", "",
@@ -324,12 +353,8 @@ def _markdown(run: dict[str, Any], report: dict[str, Any], evidence: dict[str, d
         ))
     if not report["findings"]:
         lines.extend(("No result broke its tool's declared output schema.", ""))
-    lines.extend(("## Calls", "", "| ID | Tool | Status | Duration (ms) | Truncated | Checks |",
-                  "|---|---|---|---:|---|---|"))
-    for record in evidence.values():
-        outcomes = ", ".join(f"{check['id']} {check['detail']}" for check in record["checks"]) or "none"
-        lines.append(f"| {record['id']} | {_escape(record['tool'])} | {record['status']} | "
-                     f"{record['duration_ms']} | {'yes' if record['truncated'] else 'no'} | {outcomes} |")
+    lines.extend(("## Calls", "", "| " + " | ".join(CALL_COLUMNS) + " |", "|---|---|---|---:|---|---|---|"))
+    lines.extend("| " + " | ".join((row[0], _escape(row[1]), *row[2:])) + " |" for row in call_rows(evidence))
     for record in evidence.values():
         lines.extend(("", f"### {record['id']} {_escape(record['tool'])}: {record['status']}", "",
                       f"Purpose: {_escape(record['purpose']) or 'none given'}", "", "Arguments:", ""))
@@ -338,7 +363,9 @@ def _markdown(run: dict[str, Any], report: dict[str, Any], evidence: dict[str, d
         lines.extend(_code_block(record["result"]))
         note = record.get("model_observation")
         missing = record.get("model_observation_unavailable") or "the run stopped first"
-        lines.extend(("Model's observation:", "", _escape(note) if note else f"None ({missing}).", ""))
+        verdict = f" (verdict: {record['model_verdict']})" if note else ""
+        lines.extend((f"Model's observation{verdict}:", "",
+                      _escape(note) if note else f"None ({missing}).", ""))
     if report["refused_calls"]:
         lines.extend(("", "## Refused calls", "", "Planned calls that MCP Probe did not send.", ""))
         for item in report["refused_calls"]:
@@ -365,8 +392,9 @@ def write_run(report_dir: Path, settings: Configuration, state: Any, trace: Any,
     auth = settings.server.auth
     limitations = [
         "A run with zero findings does not certify server correctness.",
-        "The model summary and the model's observations are the model's own reading and are not "
-        "checked. Only the findings are confirmed by MCP Probe.",
+        "The model summary and the model's verdicts and observations are the model's own reading "
+        "and are not checked. Only the findings are confirmed by MCP Probe, and only they affect "
+        "the exit code.",
         "Evidence is bounded and sanitized; truncated results are marked.",
     ]
     if status != "completed":
@@ -398,7 +426,10 @@ def write_run(report_dir: Path, settings: Configuration, state: Any, trace: Any,
     report = {
         **summary, "schema_version": 1, "run_status": status, "exit_code": exit_code,
         "confirmed_failure_count": confirmed, "model_summary": state.summary, "findings": state.findings,
+        "suspect_results": [record["id"] for record in trace.evidence.values()
+                            if record.get("model_verdict") == "suspect"],
         "calls": [{"id": record["id"], "tool": record["tool"], "status": record["status"],
+                   "model_verdict": record.get("model_verdict"),
                    "model_observation": record.get("model_observation")}
                   for record in trace.evidence.values()],
         "checks": list(trace.checks.values()), "refused_calls": trace.denials,

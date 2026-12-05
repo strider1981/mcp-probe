@@ -217,13 +217,13 @@ What it does, in order:
 4. **Runs the calls one by one**, in the order given. For each call MCP Probe:
    - checks the tool name against the allowlist and the arguments against the tool's input schema, and refuses an exact repeat of an earlier call;
    - sends the call once, with no retry, and logs the arguments and the result as evidence (`E001`, `E002`, ...);
-   - sends the result to the model, which replies with a short observation, and logs that observation;
+   - sends the result to the model, which judges the result itself (not only whether the call went through) and replies with a verdict (`ok`, `suspect` or `unclear`) and a short observation giving the reason; both are logged;
    - moves on to the next call.
 5. **Carries on after a failure.** A refused call, a tool error, a protocol error or a call that times out is logged and the next call is run. The same goes for a model that gives no usable observation.
 6. **Asks the model for a summary**: one short conclusion that answers your goal. This is one extra request, not counted in `--max-steps`.
 7. **Writes the report.**
 
-While it runs, progress lines go to stderr. At the end the report folder's path is printed to stdout.
+While it runs, progress lines go to stderr. At the end the Calls table from the report (one row per call: status, duration, checks and the model's verdict) is also printed to stderr, and the report folder's path is printed to stdout.
 
 Because all calls are planned before the first one is made, the model cannot follow up on a surprising result with a new call. To dig further, run again with a goal that names the extra case.
 
@@ -321,7 +321,7 @@ The report folder holds four files:
 Two kinds of statement appear in the report, and they carry different weight:
 
 - **Findings** come only from MCP Probe's own check: a successful call whose result does not match the tool's declared output schema. Each is a `CONFIRMED_CONTRACT_FAILURE` and makes the run exit with `1`.
-- **The model's observations and summary** are the model's own reading. MCP Probe does not check them, so confirm them against the recorded arguments and results. The model never sees images or other binary results, only their type and size.
+- **The model's verdicts, observations and summary** are the model's own reading. Results the model marked `suspect` are listed at the top of the report and in `suspect_results` in `report.json`, but they do not change the exit code. MCP Probe does not check them, so confirm them against the recorded arguments and results. The model never sees images or other binary results, only their type and size.
 
 A tool error does not by itself raise a finding. It is shown in the call's status and result, and the model is asked to comment on it.
 
